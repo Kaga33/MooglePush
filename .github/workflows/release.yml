@@ -1,0 +1,114 @@
+name: Release MooglePush
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download Dalamud dependencies
+        shell: pwsh
+        run: |
+          $dalamudDir = Join-Path $env:GITHUB_WORKSPACE "dalamud"
+          $distDir = Join-Path $dalamudDir "dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          $zipPath = Join-Path $dalamudDir "latest.zip"
+          Invoke-WebRequest -Uri "https://goatcorp.github.io/dalamud-distrib/latest.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $distDir -Force
+          if (-not (Test-Path (Join-Path $distDir "Dalamud.dll"))) {
+              Write-Error "Failed to locate Dalamud.dll in downloaded distribution."
+              exit 1
+          }
+          "DALAMUD_HOME=$distDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Prepare version and build Release
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $rawVersion = $tag.TrimStart('v', 'V')
+          $parts = $rawVersion.Split('.')
+          while ($parts.Count -lt 4) {
+              $parts += '0'
+          }
+          $assemblyVersion = ($parts[0..3] -join '.')
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ASSEMBLY_VERSION=$assemblyVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $manifestPath = "MooglePush.json"
+          $manifest = Get-Content -Path $manifestPath -Raw -Encoding utf8 | ConvertFrom-Json
+          $manifest.AssemblyVersion = $assemblyVersion
+          $manifestJson = $manifest | ConvertTo-Json -Depth 10
+          [System.IO.File]::WriteAllText((Resolve-Path $manifestPath), $manifestJson + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          dotnet build --configuration Release -p:Version=$assemblyVersion
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
+          $latestZip = Get-ChildItem -Path "bin" -Recurse -Filter "latest.zip" | Select-Object -First 1
+          if ($null -eq $latestZip) {
+              Write-Error "Could not find latest.zip under bin/."
+              exit 1
+          }
+          "PACKAGE_PATH=$($latestZip.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          files: ${{ env.PACKAGE_PATH }}
+          generate_release_notes: true
+
+      - name: Update pluginmaster.json and commit to main
+        shell: pwsh
+        run: |
+          git checkout -- MooglePush.json
+          git fetch origin main
+          git checkout -B main origin/main
+
+          $manifestPath = "MooglePush.json"
+          $manifest = Get-Content -Path $manifestPath -Raw -Encoding utf8 | ConvertFrom-Json
+          $manifest.AssemblyVersion = $env:ASSEMBLY_VERSION
+          $manifestJson = $manifest | ConvertTo-Json -Depth 10
+          [System.IO.File]::WriteAllText((Resolve-Path $manifestPath), $manifestJson + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          $masterPath = "pluginmaster.json"
+          $plugins = @(Get-Content -Path $masterPath -Raw -Encoding utf8 | ConvertFrom-Json)
+          $downloadUrl = "https://github.com/Kaga33/MooglePush/releases/download/$($env:RELEASE_TAG)/latest.zip"
+          $unixNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+
+          foreach ($plugin in $plugins) {
+              $plugin.AssemblyVersion = $env:ASSEMBLY_VERSION
+              $plugin.LastUpdate = $unixNow
+              $plugin.DownloadLinkInstall = $downloadUrl
+              $plugin.DownloadLinkUpdate = $downloadUrl
+              $plugin.DownloadLinkTesting = $downloadUrl
+          }
+
+          $jsonOut = ConvertTo-Json -InputObject @($plugins) -Depth 10
+          [System.IO.File]::WriteAllText((Resolve-Path $masterPath), $jsonOut + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pluginmaster.json MooglePush.json
+          if ((git status --porcelain).Length -gt 0) {
+              git commit -m "chore: release $($env:RELEASE_TAG) pluginmaster.json"
+              git push origin main
+          }

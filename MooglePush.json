@@ -1,0 +1,24 @@
+{
+  "Author": "Kaga33",
+  "Name": "莫古力传书 (MooglePush)",
+  "InternalName": "MooglePush",
+  "AssemblyVersion": "0.1.0.0",
+  "Description": "《最终幻想14》国服专用事件监听与免费 Webhook 推送插件。支持排本弹窗、悄悄话、聊天关键词、雇员出货与副本状态推送到 Bark、飞书、钉钉、企业微信或 QQ 机器人，内置 3 步新手向导，1 分钟上手。",
+  "ApplicableVersion": "any",
+  "RepoUrl": "https://github.com/Kaga33/MooglePush",
+  "DalamudApiLevel": 15,
+  "IconUrl": "https://raw.githubusercontent.com/Kaga33/MooglePush/main/images/icon.png",
+  "AcceptsFeedback": true,
+  "Punchline": "把排本弹窗、悄悄话与雇员出货实时推送到你的手机或聊天软件，小白 1 分钟上手。",
+  "Tags": [
+    "MooglePush",
+    "莫古力传书",
+    "Webhook",
+    "推送",
+    "提醒",
+    "Bark",
+    "飞书",
+    "钉钉",
+    "QQ"
+  ]
+}
