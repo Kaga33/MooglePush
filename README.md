@@ -42,8 +42,6 @@
      ```
 4. 打开插件安装器（`/xlplugins`），搜索 **莫古力传书** 或 **MooglePush**，点击安装即可。
 
-> 上架卫月官库及同步进入 `Dalamud-DailyRoutines/PluginDistD17` 的具体提交步骤，请参见 [PUBLISHING.md](PUBLISHING.md)。
-
 ---
 
 ## 1 分钟快速上手
