@@ -100,6 +100,14 @@ jobs:
           $unixNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 
           foreach ($plugin in $plugins) {
+              $plugin.Name = $manifest.Name
+              $plugin.Punchline = $manifest.Punchline
+              $plugin.Description = $manifest.Description
+              $plugin.IconUrl = $manifest.IconUrl
+              $plugin.ApplicableVersion = $manifest.ApplicableVersion
+              $plugin.DalamudApiLevel = $manifest.DalamudApiLevel
+              $plugin.AcceptsFeedback = $manifest.AcceptsFeedback
+              $plugin.Tags = $manifest.Tags
               $plugin.AssemblyVersion = $env:ASSEMBLY_VERSION
               $plugin.LastUpdate = $unixNow
               $plugin.DownloadLinkInstall = $downloadUrl
