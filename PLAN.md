@@ -61,15 +61,37 @@
 1. 根目录 `pluginmaster.json`：作者 `Kaga33`，名称 `MooglePush`（莫古力传书），仓库 `https://github.com/Kaga33/MooglePush`，默认配置 `DownloadLink*` 指向 Releases 的 `latest.zip`。
 2. `.github/workflows/release.yml`：
    - 触发条件：推送 `v*` 标签。
-   - 运行环境：`windows-latest`，使用 `.NET 9`。
-   - 流程：Release 编译 → 查找生成的 `latest.zip` → 创建 GitHub Release 并上传附件 → 用 PowerShell 自动更新根目录 `pluginmaster.json` 中的 `AssemblyVersion`、`LastUpdate` 和下载链接（保持 JSON 数组 `[...]` 格式）→ 自动提交回 `main` 分支。
+   - 运行环境：`windows-latest`，使用 `.NET 10`。
+   - 流程：Release 编译 → 查找生成的 `latest.zip` → 创建 GitHub Release 并上传附件 → 用 PowerShell 自动更新根目录 `pluginmaster.json` 中的 `AssemblyVersion`、`LastUpdate` 和下载链接（保持 JSON 数组 `[...]` 格式）并同步 `MooglePush.json` 与 `MooglePush.csproj` 版本号 → 自动提交回 `main` 分支。
 3. `.gitignore` 和面向普通玩家的中文 `README.md`（包含自定义插件源订阅链接、jsDelivr 加速链接和本地编译说明）。
 
 ---
 
-## 四、开发进度追踪
+## 四、v0.2.0 迭代增强（已完成）
+
+### 1. 可靠性与安全修复
+- 修复飞书/钉钉使用“自定义关键词：莫古力”时真实事件不含“莫古力”导致被拦截的问题（所有标准文本推送统一附带“莫古力传书”前缀）。
+- 升级 `WebhookDispatcher` 为按渠道隔离的并发派发，避免单个异常渠道超时阻塞其他正常渠道；使用 `SocketsHttpHandler` 连接生命周期管理，并为高优先级事件提供 1 次自动重试。
+- 智能规整 Bark 粘贴的默认示例 URL（去除多余后缀路径），并支持为排本/满员等紧急事件启用 Bark 时效性通知（`timeSensitive`）与持续响铃（`call=1`）。
+- 修复跨服队员死亡识别（优先解析 `PlayerPayload` 角色名）；修复前台取消倒计时未清除冷却的问题；`OnFrameworkUpdate` 轮询节流与登出状态重置；清理 `ReadOnlySeString.ExtractText()` 过时警告。
+- 渠道敏感字段（Webhook URL、密钥/Token）默认打码防直播/截图泄露，支持一键切换显示。
+
+### 2. 新增高价值功能
+- **按渠道事件路由**：每个渠道可默认接收全部事件，或勾选仅接收指定事件（满足“个人收悄悄话/雇员 + 固定队群收副本战报”隔离需求）。
+- **招募板 / 小队挂机监听**：支持队员加入/离开提醒、达到目标人数（4/8 人）满员提醒，以及招募超时/结束提醒。
+- **雇员出货防吞合并推送 + 雇员探险归来提醒**：短时间多笔出货自动合并汇总，不漏单也不刷屏。
+- **社交与防错过补全**：一键监听提及自己角色名/外号、收到组队邀请、交易申请、新莫古力邮件、自动离开（AFK）提醒。
+- **跨服狩猎贝增强**：支持勾选指定频道全量转发（免填关键词），并新增全局“排除词 / 黑名单”过滤无效刷屏与广告。
+- **快捷指令与勿扰时段**：支持 `/mpush on|off|toggle|bg|status|test|help`（方便绑定游戏宏），支持配置跨午夜勿扰时段（可豁免紧急事件）。
+- **更多免费渠道**：新增 `ntfy`（安卓零注册开源推送）、`KOOK`（开黑啦机器人频道消息）、`Discord`（Webhook）、`PushPlus`（微信直推）。
+- **小白体验增强**：常规设置顶部增加实时状态仪表盘、关键词规则实时试测框、脱敏配置导入导出（自动清除密钥与链接）。
+
+---
+
+## 五、开发进度追踪
 - [x] 1. 初始化项目结构、`.csproj`、插件清单 `.json`、`.gitignore` 与 CI/CD 工作流
 - [x] 2. 完成 `Configuration.cs` 与核心服务（`EventMonitor.cs`、`WebhookDispatcher.cs`）
 - [x] 3. 完成 UI 窗口（`WizardWindow.cs`、`ConfigWindow.cs`）与插件入口注册
 - [x] 4. 本地执行 `dotnet build` 修复全部报错与警告
 - [x] 5. 编写面向小白的中文 `README.md`
+- [x] 6. v0.2.0 全面升级：核心修复、并发推送、事件路由、招募/社交/狩猎/合并出货、新渠道、UI 体验与更新管理文档落地
