@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -17,11 +18,13 @@ using Newtonsoft.Json.Linq;
 namespace MooglePush.Services;
 
 public sealed record PushPayload(
+    PushEventKind Kind,
     string EventName,
     string Title,
     string Message,
     string PlayerName,
-    DateTimeOffset Timestamp);
+    DateTimeOffset Timestamp,
+    bool IsUrgent = false);
 
 public sealed record PushLogEntry(
     DateTimeOffset Time,
@@ -30,40 +33,54 @@ public sealed record PushLogEntry(
     bool Success,
     string Detail);
 
+public sealed record DispatcherStats(
+    int TodaySuccessCount,
+    int TodayFailureCount,
+    PushLogEntry? LastLog);
+
 /// <summary>
-/// 异步 HTTP Webhook 推送调度器：使用单例 HttpClient + 后台队列，绝不阻塞游戏主线程。
+/// 异步 HTTP Webhook 推送调度器：
+/// 使用单例 HttpClient + 按渠道隔离的独立异步队列，避免单个慢渠道阻塞其他渠道，绝不阻塞游戏主线程。
 /// </summary>
 public sealed class WebhookDispatcher : IDisposable
 {
-    private const int MaxLogCount = 20;
+    private const int MaxLogCount = 30;
+    private const string BrandName = "莫古力传书";
 
     private readonly Configuration config;
     private readonly IPluginLog pluginLog;
     private readonly HttpClient httpClient;
-    private readonly Channel<(PushChannel Channel, PushPayload Payload)> queue;
     private readonly CancellationTokenSource cts = new();
-    private readonly Task workerTask;
+    private readonly ConcurrentDictionary<Guid, ChannelWorker> channelWorkers = new();
+
     private readonly object logLock = new();
     private readonly List<PushLogEntry> logs = [];
+    private DateOnly statsDate = DateOnly.FromDateTime(DateTime.Now);
+    private int todaySuccessCount;
+    private int todayFailureCount;
+
+    private sealed class ChannelWorker
+    {
+        public required Channel<(PushChannel Channel, PushPayload Payload)> Queue { get; init; }
+        public required Task Task { get; init; }
+    }
 
     public WebhookDispatcher(Configuration config, IPluginLog pluginLog)
     {
         this.config = config;
         this.pluginLog = pluginLog;
-        this.httpClient = new HttpClient
+
+        var handler = new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            ConnectTimeout = TimeSpan.FromSeconds(5),
+        };
+
+        this.httpClient = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromSeconds(5),
         };
-        this.httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("MooglePush/1.0");
-
-        this.queue = Channel.CreateBounded<(PushChannel, PushPayload)>(new BoundedChannelOptions(100)
-        {
-            FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = true,
-            SingleWriter = false,
-        });
-
-        this.workerTask = Task.Run(this.ProcessQueueAsync);
+        this.httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("MooglePush/0.3");
     }
 
     public void Enqueue(PushPayload payload)
@@ -73,18 +90,11 @@ public sealed class WebhookDispatcher : IDisposable
             return;
         }
 
-        List<PushChannel> enabledChannels;
-        lock (this.config)
-        {
-            enabledChannels = this.config.Channels
-                .Where(c => c.Enabled)
-                .Select(c => c.Clone())
-                .ToList();
-        }
-
+        var enabledChannels = this.config.SnapshotEnabledChannels(payload.Kind);
         foreach (var channel in enabledChannels)
         {
-            this.queue.Writer.TryWrite((channel, payload));
+            var worker = this.GetOrCreateWorker(channel.Id);
+            worker.Queue.Writer.TryWrite((channel, payload));
         }
     }
 
@@ -92,15 +102,30 @@ public sealed class WebhookDispatcher : IDisposable
     {
         var snapshot = channel.Clone();
         var payload = new PushPayload(
+            Kind: PushEventKind.Test,
             EventName: "测试推送",
             Title: "莫古力传书 · 测试消息",
             Message: "库啵！如果你能看到这条消息，说明推送配置已经成功联通啦！",
             PlayerName: string.IsNullOrWhiteSpace(playerName) ? "光之战士" : playerName,
-            Timestamp: DateTimeOffset.Now);
+            Timestamp: DateTimeOffset.Now,
+            IsUrgent: false);
 
-        var entry = await this.SendSingleAsync(snapshot, payload, this.cts.Token).ConfigureAwait(false);
+        var entry = await this.SendWithOptionalRetryAsync(snapshot, payload, this.cts.Token).ConfigureAwait(false);
         this.AddLog(entry);
         return entry;
+    }
+
+    public async Task<List<PushLogEntry>> SendTestToAllEnabledAsync(string playerName)
+    {
+        var enabledChannels = this.config.SnapshotEnabledChannels(PushEventKind.Test);
+        if (enabledChannels.Count == 0)
+        {
+            return [];
+        }
+
+        var tasks = enabledChannels.Select(ch => this.SendTestAsync(ch, playerName)).ToArray();
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        return [.. results];
     }
 
     public List<PushLogEntry> GetLogsSnapshot()
@@ -108,6 +133,18 @@ public sealed class WebhookDispatcher : IDisposable
         lock (this.logLock)
         {
             return [.. this.logs];
+        }
+    }
+
+    public DispatcherStats GetStatsSnapshot()
+    {
+        lock (this.logLock)
+        {
+            this.ResetDailyStatsIfNeededLocked();
+            return new DispatcherStats(
+                this.todaySuccessCount,
+                this.todayFailureCount,
+                this.logs.Count > 0 ? this.logs[0] : null);
         }
     }
 
@@ -119,13 +156,37 @@ public sealed class WebhookDispatcher : IDisposable
         }
     }
 
-    private async Task ProcessQueueAsync()
+    public void RemoveChannelWorker(Guid channelId)
+    {
+        if (this.channelWorkers.TryRemove(channelId, out var worker))
+        {
+            worker.Queue.Writer.TryComplete();
+        }
+    }
+
+    private ChannelWorker GetOrCreateWorker(Guid channelId)
+    {
+        return this.channelWorkers.GetOrAdd(channelId, _ =>
+        {
+            var queue = Channel.CreateBounded<(PushChannel, PushPayload)>(new BoundedChannelOptions(50)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false,
+            });
+
+            var task = Task.Run(() => this.ProcessChannelQueueAsync(queue));
+            return new ChannelWorker { Queue = queue, Task = task };
+        });
+    }
+
+    private async Task ProcessChannelQueueAsync(Channel<(PushChannel Channel, PushPayload Payload)> channelQueue)
     {
         try
         {
-            await foreach (var (channel, payload) in this.queue.Reader.ReadAllAsync(this.cts.Token).ConfigureAwait(false))
+            await foreach (var (channel, payload) in channelQueue.Reader.ReadAllAsync(this.cts.Token).ConfigureAwait(false))
             {
-                var entry = await this.SendSingleAsync(channel, payload, this.cts.Token).ConfigureAwait(false);
+                var entry = await this.SendWithOptionalRetryAsync(channel, payload, this.cts.Token).ConfigureAwait(false);
                 this.AddLog(entry);
             }
         }
@@ -135,7 +196,18 @@ public sealed class WebhookDispatcher : IDisposable
         }
         catch (Exception ex)
         {
-            this.pluginLog.Error(ex, "莫古力传书后台推送队列发生未预期异常");
+            this.pluginLog.Error(ex, "[MooglePush] 渠道后台推送队列发生未预期异常");
+        }
+    }
+
+    private void ResetDailyStatsIfNeededLocked()
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        if (this.statsDate != today)
+        {
+            this.statsDate = today;
+            this.todaySuccessCount = 0;
+            this.todayFailureCount = 0;
         }
     }
 
@@ -143,6 +215,16 @@ public sealed class WebhookDispatcher : IDisposable
     {
         lock (this.logLock)
         {
+            this.ResetDailyStatsIfNeededLocked();
+            if (entry.Success)
+            {
+                this.todaySuccessCount++;
+            }
+            else
+            {
+                this.todayFailureCount++;
+            }
+
             this.logs.Insert(0, entry);
             if (this.logs.Count > MaxLogCount)
             {
@@ -151,7 +233,36 @@ public sealed class WebhookDispatcher : IDisposable
         }
     }
 
-    private async Task<PushLogEntry> SendSingleAsync(PushChannel channel, PushPayload payload, CancellationToken cancellationToken)
+    private async Task<PushLogEntry> SendWithOptionalRetryAsync(PushChannel channel, PushPayload payload, CancellationToken cancellationToken)
+    {
+        var (firstEntry, transientFailure) = await this.SendSingleAsync(channel, payload, cancellationToken).ConfigureAwait(false);
+        if (firstEntry.Success || !transientFailure || !payload.IsUrgent || !this.config.RetryUrgentOnce || cancellationToken.IsCancellationRequested)
+        {
+            return firstEntry;
+        }
+
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return firstEntry;
+        }
+
+        var (retryEntry, _) = await this.SendSingleAsync(channel, payload, cancellationToken).ConfigureAwait(false);
+        if (retryEntry.Success)
+        {
+            return retryEntry with { Detail = "首次波动后自动重试 1 次成功" };
+        }
+
+        return retryEntry with { Detail = $"{retryEntry.Detail}（已自动重试 1 次）" };
+    }
+
+    private async Task<(PushLogEntry Entry, bool IsTransientFailure)> SendSingleAsync(
+        PushChannel channel,
+        PushPayload payload,
+        CancellationToken cancellationToken)
     {
         var channelName = string.IsNullOrWhiteSpace(channel.Name)
             ? Configuration.GetChannelShortName(channel.Type)
@@ -162,7 +273,8 @@ public sealed class WebhookDispatcher : IDisposable
             using var request = this.BuildHttpRequest(channel, payload, out var buildError);
             if (request == null)
             {
-                return new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, buildError ?? "配置填写不完整，请检查推送地址。");
+                var errEntry = new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, buildError ?? "配置填写不完整，请检查推送地址。");
+                return (errEntry, false);
             }
 
             using var response = await this.httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
@@ -171,28 +283,136 @@ public sealed class WebhookDispatcher : IDisposable
             if (!response.IsSuccessStatusCode)
             {
                 var friendlyHttpError = TranslateHttpStatus(response.StatusCode, channel.Type, responseBody);
+                var isTransient = (int)response.StatusCode is 429 or >= 500;
                 this.pluginLog.Warning($"[MooglePush] 推送失败 ({channelName}, {(int)response.StatusCode}): {friendlyHttpError}");
-                return new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, friendlyHttpError);
+                return (new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, friendlyHttpError), isTransient);
             }
 
             if (TryCheckPlatformError(channel.Type, responseBody, out var platformError))
             {
                 this.pluginLog.Warning($"[MooglePush] 平台返回业务错误 ({channelName}): {platformError}");
-                return new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, platformError);
+                return (new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, platformError), false);
             }
 
-            return new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, true, "推送成功");
+            return (new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, true, "推送成功"), false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, "插件正在卸载，本次推送已取消。");
+            return (new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, "插件正在卸载，本次推送已取消。"), false);
         }
         catch (Exception ex)
         {
             var friendlyError = TranslateException(ex, channel.Type);
+            var isTransient = ex is TaskCanceledException or TimeoutException or HttpRequestException;
             this.pluginLog.Warning(ex, $"[MooglePush] 推送异常 ({channelName}): {friendlyError}");
-            return new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, friendlyError);
+            return (new PushLogEntry(DateTimeOffset.Now, payload.EventName, channelName, false, friendlyError), isTransient);
         }
+    }
+
+    private static string FormatBrandedTitle(string rawTitle)
+    {
+        if (string.IsNullOrWhiteSpace(rawTitle))
+        {
+            return BrandName;
+        }
+
+        return rawTitle.Contains("莫古力", StringComparison.Ordinal)
+            ? rawTitle
+            : $"{BrandName} · {rawTitle}";
+    }
+
+    private static string FormatStandardTextBody(PushPayload payload)
+    {
+        var brandedTitle = FormatBrandedTitle(payload.Title);
+        return $"【{brandedTitle}】\n{payload.Message}\n角色：{payload.PlayerName} | 时间：{payload.Timestamp:HH:mm:ss}";
+    }
+
+    internal static bool TryNormalizeBarkEndpoint(string rawInput, [NotNullWhen(true)] out Uri? endpointUri)
+    {
+        endpointUri = null;
+        var trimmed = rawInput?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            var keySegment = trimmed.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(keySegment))
+            {
+                return false;
+            }
+
+            return TryCreateHttpUri($"https://api.day.app/{keySegment}", out endpointUri);
+        }
+
+        if (!TryCreateHttpUri(trimmed, out var parsed))
+        {
+            return false;
+        }
+
+        var segments = parsed.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        // 兼容用户从 Bark App 首页直接复制示例链接（如 https://api.day.app/MyKey/这里改成你自己的推送内容）
+        var firstSegment = segments[0];
+        var builder = new UriBuilder(parsed.Scheme, parsed.Host, parsed.Port)
+        {
+            Path = "/" + firstSegment,
+        };
+        endpointUri = builder.Uri;
+        return true;
+    }
+
+    internal static bool TryParseNtfyEndpoint(string rawInput, [NotNullWhen(true)] out Uri? rootUri, out string topic)
+    {
+        rootUri = null;
+        topic = string.Empty;
+        var trimmed = rawInput?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            topic = trimmed.Trim('/');
+            if (string.IsNullOrWhiteSpace(topic) || topic.Contains('/'))
+            {
+                return false;
+            }
+
+            return TryCreateHttpUri("https://ntfy.sh/", out rootUri);
+        }
+
+        if (!TryCreateHttpUri(trimmed, out var parsed))
+        {
+            return false;
+        }
+
+        var segments = parsed.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        topic = segments[^1];
+        var basePath = segments.Length > 1
+            ? "/" + string.Join('/', segments[..^1]) + "/"
+            : "/";
+
+        var builder = new UriBuilder(parsed.Scheme, parsed.Host, parsed.Port)
+        {
+            Path = basePath,
+        };
+        rootUri = builder.Uri;
+        return !string.IsNullOrWhiteSpace(topic);
     }
 
     private HttpRequestMessage? BuildHttpRequest(PushChannel channel, PushPayload payload, out string? error)
@@ -204,20 +424,9 @@ public sealed class WebhookDispatcher : IDisposable
         {
             case ChannelType.Bark:
             {
-                if (string.IsNullOrWhiteSpace(rawUrl))
+                if (!TryNormalizeBarkEndpoint(rawUrl, out var uri))
                 {
-                    error = "请填写 Bark 推送地址或专属 Key（例如 https://api.day.app/你的Key）。";
-                    return null;
-                }
-
-                var barkUrl = rawUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                              rawUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-                    ? rawUrl.TrimEnd('/')
-                    : $"https://api.day.app/{rawUrl.Trim('/')}";
-
-                if (!TryCreateHttpUri(barkUrl, out var uri))
-                {
-                    error = "Bark 推送地址格式不正确，请检查是否复制完整（需以 https:// 开头，或只填专属 Key）。";
+                    error = "Bark 推送地址或专属 Key 格式不正确，请粘贴 App 首页链接（如 https://api.day.app/你的Key）或直接填专属 Key。";
                     return null;
                 }
 
@@ -225,14 +434,27 @@ public sealed class WebhookDispatcher : IDisposable
                 {
                     ["title"] = payload.Title,
                     ["body"] = $"{payload.Message}\n角色：{payload.PlayerName} · {payload.Timestamp:HH:mm:ss}",
-                    ["group"] = "莫古力传书",
+                    ["group"] = BrandName,
                 };
 
-                var req = new HttpRequestMessage(HttpMethod.Post, uri)
+                if (payload.IsUrgent)
+                {
+                    if (channel.BarkTimeSensitiveForUrgent)
+                    {
+                        jsonObj["level"] = "timeSensitive";
+                    }
+
+                    if (channel.BarkCallRingForUrgent)
+                    {
+                        jsonObj["call"] = "1";
+                        jsonObj["sound"] = "alarm";
+                    }
+                }
+
+                return new HttpRequestMessage(HttpMethod.Post, uri)
                 {
                     Content = new StringContent(jsonObj.ToString(Formatting.None), Encoding.UTF8, "application/json"),
                 };
-                return req;
             }
 
             case ChannelType.Feishu:
@@ -243,13 +465,12 @@ public sealed class WebhookDispatcher : IDisposable
                     return null;
                 }
 
-                var text = $"【{payload.Title}】\n{payload.Message}\n角色：{payload.PlayerName} | 时间：{payload.Timestamp:HH:mm:ss}";
                 var jsonObj = new JObject
                 {
                     ["msg_type"] = "text",
                     ["content"] = new JObject
                     {
-                        ["text"] = text,
+                        ["text"] = FormatStandardTextBody(payload),
                     },
                 };
 
@@ -285,13 +506,12 @@ public sealed class WebhookDispatcher : IDisposable
                     targetUrl = $"{targetUrl}{separator}timestamp={timestampMs}&sign={Uri.EscapeDataString(sign)}";
                 }
 
-                var text = $"【{payload.Title}】\n{payload.Message}\n角色：{payload.PlayerName} | 时间：{payload.Timestamp:HH:mm:ss}";
                 var jsonObj = new JObject
                 {
                     ["msgtype"] = "text",
                     ["text"] = new JObject
                     {
-                        ["content"] = text,
+                        ["content"] = FormatStandardTextBody(payload),
                     },
                 };
 
@@ -309,14 +529,122 @@ public sealed class WebhookDispatcher : IDisposable
                     return null;
                 }
 
-                var text = $"【{payload.Title}】\n{payload.Message}\n角色：{payload.PlayerName} | 时间：{payload.Timestamp:HH:mm:ss}";
                 var jsonObj = new JObject
                 {
                     ["msgtype"] = "text",
                     ["text"] = new JObject
                     {
-                        ["content"] = text,
+                        ["content"] = FormatStandardTextBody(payload),
                     },
+                };
+
+                return new HttpRequestMessage(HttpMethod.Post, uri)
+                {
+                    Content = new StringContent(jsonObj.ToString(Formatting.None), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            case ChannelType.Ntfy:
+            {
+                if (!TryParseNtfyEndpoint(rawUrl, out var rootUri, out var topic))
+                {
+                    error = "请填写 ntfy 主题名或完整主题链接（例如 https://ntfy.sh/你的专属主题名，或直接填主题名）。";
+                    return null;
+                }
+
+                var jsonObj = new JObject
+                {
+                    ["topic"] = topic,
+                    ["title"] = FormatBrandedTitle(payload.Title),
+                    ["message"] = $"{payload.Message}\n角色：{payload.PlayerName} · {payload.Timestamp:HH:mm:ss}",
+                    ["priority"] = payload.IsUrgent ? 5 : 3,
+                };
+
+                var req = new HttpRequestMessage(HttpMethod.Post, rootUri)
+                {
+                    Content = new StringContent(jsonObj.ToString(Formatting.None), Encoding.UTF8, "application/json"),
+                };
+
+                var token = channel.Secret?.Trim() ?? string.Empty;
+                if (!string.IsNullOrEmpty(token))
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                }
+
+                return req;
+            }
+
+            case ChannelType.PushPlus:
+            {
+                var token = ExtractPushPlusToken(rawUrl);
+                if (string.IsNullOrWhiteSpace(token))
+                {
+                    error = "请填写 PushPlus 的用户 Token（在 pushplus.plus 官网登录后直接复制即可）。";
+                    return null;
+                }
+
+                var jsonObj = new JObject
+                {
+                    ["token"] = token,
+                    ["title"] = FormatBrandedTitle(payload.Title),
+                    ["content"] = $"{payload.Message}\n角色：{payload.PlayerName} | 时间：{payload.Timestamp:HH:mm:ss}",
+                    ["template"] = "txt",
+                };
+
+                return new HttpRequestMessage(HttpMethod.Post, "https://www.pushplus.plus/send")
+                {
+                    Content = new StringContent(jsonObj.ToString(Formatting.None), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            case ChannelType.Kook:
+            {
+                var channelId = rawUrl;
+                if (string.IsNullOrWhiteSpace(channelId) || !channelId.All(char.IsDigit))
+                {
+                    error = "请填写正确的 KOOK 目标文字频道 ID（纯数字，右键频道即可复制 ID）。";
+                    return null;
+                }
+
+                var botToken = channel.Secret?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(botToken))
+                {
+                    error = "请填写 KOOK 机器人 Token（在 KOOK 开发者中心“机器人”页面复制）。";
+                    return null;
+                }
+
+                if (botToken.StartsWith("Bot ", StringComparison.OrdinalIgnoreCase))
+                {
+                    botToken = botToken[4..].Trim();
+                }
+
+                var jsonObj = new JObject
+                {
+                    ["target_id"] = channelId,
+                    ["type"] = 1,
+                    ["content"] = FormatStandardTextBody(payload),
+                };
+
+                var req = new HttpRequestMessage(HttpMethod.Post, "https://www.kookapp.cn/api/v3/message/create")
+                {
+                    Content = new StringContent(jsonObj.ToString(Formatting.None), Encoding.UTF8, "application/json"),
+                };
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bot {botToken}");
+                return req;
+            }
+
+            case ChannelType.Discord:
+            {
+                if (!TryCreateHttpUri(rawUrl, out var uri))
+                {
+                    error = "Discord Webhook 地址格式不正确，请粘贴频道设置里复制的 https://discord.com/api/webhooks/... 链接。";
+                    return null;
+                }
+
+                var jsonObj = new JObject
+                {
+                    ["username"] = BrandName,
+                    ["content"] = FormatStandardTextBody(payload),
                 };
 
                 return new HttpRequestMessage(HttpMethod.Post, uri)
@@ -350,7 +678,6 @@ public sealed class WebhookDispatcher : IDisposable
                     ? "/send_group_msg"
                     : "/send_private_msg";
 
-                // 如果用户误贴了完整路径，统一回退到根地址再拼接接口
                 if (normalizedBase.EndsWith("/send_private_msg", StringComparison.OrdinalIgnoreCase))
                 {
                     normalizedBase = normalizedBase[..^"/send_private_msg".Length];
@@ -366,11 +693,10 @@ public sealed class WebhookDispatcher : IDisposable
                     return null;
                 }
 
-                var text = $"【{payload.Title}】\n{payload.Message}\n角色：{payload.PlayerName} | 时间：{payload.Timestamp:HH:mm:ss}";
                 var jsonObj = new JObject
                 {
                     [channel.OneBotTarget == OneBotTargetType.Group ? "group_id" : "user_id"] = targetId,
-                    ["message"] = text,
+                    ["message"] = FormatStandardTextBody(payload),
                 };
 
                 var req = new HttpRequestMessage(HttpMethod.Post, uri)
@@ -394,17 +720,6 @@ public sealed class WebhookDispatcher : IDisposable
                     error = "自定义 Webhook 地址格式不正确，请填写完整的 http:// 或 https:// 地址。";
                     return null;
                 }
-
-                var template = string.IsNullOrWhiteSpace(channel.CustomBodyTemplate)
-                    ? PushChannel.DefaultCustomTemplate
-                    : channel.CustomBodyTemplate;
-
-                var bodyText = template
-                    .Replace("{{event}}", EscapeJsonInner(payload.EventName), StringComparison.Ordinal)
-                    .Replace("{{title}}", EscapeJsonInner(payload.Title), StringComparison.Ordinal)
-                    .Replace("{{message}}", EscapeJsonInner(payload.Message), StringComparison.Ordinal)
-                    .Replace("{{player}}", EscapeJsonInner(payload.PlayerName), StringComparison.Ordinal)
-                    .Replace("{{time}}", EscapeJsonInner(payload.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")), StringComparison.Ordinal);
 
                 var contentType = "application/json";
                 var req = new HttpRequestMessage(HttpMethod.Post, uri);
@@ -438,6 +753,21 @@ public sealed class WebhookDispatcher : IDisposable
                     }
                 }
 
+                var template = string.IsNullOrWhiteSpace(channel.CustomBodyTemplate)
+                    ? PushChannel.DefaultCustomTemplate
+                    : channel.CustomBodyTemplate;
+
+                var isJsonBody = contentType.Contains("json", StringComparison.OrdinalIgnoreCase);
+                string EncodeVar(string v) => isJsonBody ? EscapeJsonInner(v) : (v ?? string.Empty);
+
+                var bodyText = template
+                    .Replace("{{event}}", EncodeVar(payload.EventName), StringComparison.Ordinal)
+                    .Replace("{{title}}", EncodeVar(payload.Title), StringComparison.Ordinal)
+                    .Replace("{{message}}", EncodeVar(payload.Message), StringComparison.Ordinal)
+                    .Replace("{{player}}", EncodeVar(payload.PlayerName), StringComparison.Ordinal)
+                    .Replace("{{time}}", EncodeVar(payload.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")), StringComparison.Ordinal)
+                    .Replace("{{urgent}}", payload.IsUrgent ? "true" : "false", StringComparison.Ordinal);
+
                 req.Content = new StringContent(bodyText, Encoding.UTF8, contentType);
                 return req;
             }
@@ -446,6 +776,30 @@ public sealed class WebhookDispatcher : IDisposable
                 error = "不支持的推送渠道类型。";
                 return null;
         }
+    }
+
+    private static string ExtractPushPlusToken(string rawInput)
+    {
+        var trimmed = rawInput?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return string.Empty;
+        }
+
+        if (TryCreateHttpUri(trimmed, out var uri))
+        {
+            var query = uri.Query.TrimStart('?');
+            foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                if (eq > 0 && pair[..eq].Equals("token", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Uri.UnescapeDataString(pair[(eq + 1)..]).Trim();
+                }
+            }
+        }
+
+        return trimmed;
     }
 
     private static bool TryCreateHttpUri(string url, [NotNullWhen(true)] out Uri? uri)
@@ -584,6 +938,38 @@ public sealed class WebhookDispatcher : IDisposable
                 return false;
             }
 
+            case ChannelType.PushPlus:
+            {
+                var code = obj["code"]?.Value<int?>();
+                if (code.HasValue && code.Value != 200)
+                {
+                    var msg = obj["msg"]?.Value<string>() ?? "未知错误";
+                    error = code.Value == 900
+                        ? "PushPlus Token 无效：请重新在 pushplus.plus 官网复制您的 Token。"
+                        : $"PushPlus 返回错误（{code.Value}）：{msg}";
+                    return true;
+                }
+                return false;
+            }
+
+            case ChannelType.Kook:
+            {
+                var code = obj["code"]?.Value<int?>();
+                if (code.HasValue && code.Value != 0)
+                {
+                    var msg = obj["message"]?.Value<string>() ?? "未知错误";
+                    error = code.Value switch
+                    {
+                        401 => "KOOK 机器人 Token 无效：请检查是否复制完整或机器人是否已重置 Token。",
+                        403 or 40300 => "KOOK 机器人没有发言权限：请确认机器人已加入该服务器，且在目标文字频道拥有“查看频道”与“发送消息”权限。",
+                        40000 => $"KOOK 参数错误：请检查目标文字频道 ID 是否填写正确（{msg}）。",
+                        _ => $"KOOK 返回错误（{code.Value}）：{msg}",
+                    };
+                    return true;
+                }
+                return false;
+            }
+
             case ChannelType.OneBot:
             {
                 var retCode = obj["retcode"]?.Value<int?>();
@@ -611,8 +997,10 @@ public sealed class WebhookDispatcher : IDisposable
 
         return (int)statusCode switch
         {
-            400 => "请求参数被拒（400）：请检查地址、目标账号或自定义 JSON 格式是否正确。",
-            401 or 403 => "密钥或权限错误（401/403）：请检查 Token / 加签密钥是否填错或前后多了空格。",
+            400 => "请求参数被拒（400）：请检查地址、目标账号/频道或自定义 JSON 格式是否正确。",
+            401 or 403 => type == ChannelType.Kook
+                ? "KOOK 鉴权或权限失败（401/403）：请检查 Bot Token 是否正确，以及机器人是否在目标频道有发言权限。"
+                : "密钥或权限错误（401/403）：请检查 Token / 加签密钥是否填错或前后多了空格。",
             404 => "地址不对（404）：请检查推送链接是否复制完整，或确认机器人服务路径是否正确。",
             429 => "发送太频繁（429）：触发平台限流，请在常规设置中调大冷却秒数后再试。",
             >= 500 and < 600 => $"目标服务器暂时不可用（{(int)statusCode}）：对方平台或本地机器人服务出现异常，请稍后再试。",
@@ -624,9 +1012,12 @@ public sealed class WebhookDispatcher : IDisposable
     {
         if (ex is TaskCanceledException || ex is TimeoutException)
         {
-            return type == ChannelType.OneBot
-                ? "连接超时（5 秒）：请确认 NapCat / AstrBot / OneBot 服务已启动，且 IP 和端口填写正确。"
-                : "连接超时（5 秒）：请检查本地网络、代理设置，或确认目标地址可正常访问。";
+            return type switch
+            {
+                ChannelType.OneBot => "连接超时（5 秒）：请确认 NapCat / AstrBot / OneBot 服务已启动，且 IP 和端口填写正确。",
+                ChannelType.Discord => "连接 Discord 超时（5 秒）：请检查本地代理或网络是否能够正常访问 discord.com。",
+                _ => "连接超时（5 秒）：请检查本地网络、代理设置，或确认目标地址可正常访问。",
+            };
         }
 
         if (ex is HttpRequestException httpEx)
@@ -662,11 +1053,19 @@ public sealed class WebhookDispatcher : IDisposable
     public void Dispose()
     {
         this.cts.Cancel();
-        this.queue.Writer.TryComplete();
+
+        foreach (var worker in this.channelWorkers.Values)
+        {
+            worker.Queue.Writer.TryComplete();
+        }
 
         try
         {
-            this.workerTask.Wait(TimeSpan.FromSeconds(1));
+            var tasks = this.channelWorkers.Values.Select(w => w.Task).ToArray();
+            if (tasks.Length > 0)
+            {
+                Task.WaitAll(tasks, TimeSpan.FromSeconds(1));
+            }
         }
         catch
         {

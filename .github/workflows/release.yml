@@ -89,6 +89,11 @@ jobs:
           $manifestJson = $manifest | ConvertTo-Json -Depth 10
           [System.IO.File]::WriteAllText((Resolve-Path $manifestPath), $manifestJson + "`n", [System.Text.UTF8Encoding]::new($false))
 
+          $csprojPath = "MooglePush.csproj"
+          $csprojContent = Get-Content -Path $csprojPath -Raw -Encoding utf8
+          $csprojUpdated = [regex]::Replace($csprojContent, '<Version>[^<]*</Version>', "<Version>$($env:ASSEMBLY_VERSION)</Version>")
+          [System.IO.File]::WriteAllText((Resolve-Path $csprojPath), $csprojUpdated, [System.Text.UTF8Encoding]::new($false))
+
           $masterPath = "pluginmaster.json"
           $plugins = @(Get-Content -Path $masterPath -Raw -Encoding utf8 | ConvertFrom-Json)
           $downloadUrl = "https://github.com/Kaga33/MooglePush/releases/download/$($env:RELEASE_TAG)/latest.zip"
@@ -107,7 +112,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pluginmaster.json MooglePush.json
+          git add pluginmaster.json MooglePush.json MooglePush.csproj
           if ((git status --porcelain).Length -gt 0) {
               git commit -m "chore: release $($env:RELEASE_TAG) pluginmaster.json"
               git push origin main
